@@ -109,6 +109,7 @@ class RasterLayer(Layer):
         return RasterLayer.is_empty_layer(self._path)
 
     def _pretile(self, srs, bounds, memory_limit=None, min_dimensions=None, **kwargs):
+        times = []
         os.makedirs(os.path.dirname(self.pretile_path), exist_ok=True)
 
         # First, clip to bounding box extent without reprojecting; this is a
@@ -117,15 +118,16 @@ class RasterLayer(Layer):
             self.pretile_key, os.path.basename(self._path)
         )
 
-        ds = gdal.Warp(
-            pretile_clip_path,
-            self._path,
-            outputBounds=bounds,
-            outputBoundsSRS=srs,
-            warpMemoryLimit=memory_limit or gdal_config.GDAL_MEMORY_LIMIT,
-            warpOptions=gdal_config.GDAL_WARP_OPTIONS.copy(),
-            creationOptions=gdal_config.GDAL_WARP_CREATION_OPTIONS + ["SPARSE_OK=YES"],
-        )
+        with self._timed("Pretile - Warp #1 (clip)", times):
+            ds = gdal.Warp(
+                pretile_clip_path,
+                self._path,
+                outputBounds=bounds,
+                outputBoundsSRS=srs,
+                warpMemoryLimit=memory_limit or gdal_config.GDAL_MEMORY_LIMIT,
+                warpOptions=gdal_config.GDAL_WARP_OPTIONS.copy(),
+                creationOptions=gdal_config.GDAL_WARP_CREATION_OPTIONS + ["SPARSE_OK=YES"],
+            )
 
         # Then perform the reprojection on the clipped area, but also resample to
         # a finer resolution so that pixels at the original resolution that are only
@@ -142,21 +144,24 @@ class RasterLayer(Layer):
         width = min_dimensions[0] if use_bbox_size else warp_opts.width
         height = min_dimensions[1] if use_bbox_size else warp_opts.height
 
-        gdal.Warp(
-            self.pretile_path,
-            ds,
-            dstSRS=srs,
-            outputBounds=bounds,
-            outputBoundsSRS=srs,
-            width=width,
-            height=height,
-            warpMemoryLimit=memory_limit or gdal_config.GDAL_MEMORY_LIMIT,
-            warpOptions=(
-                gdal_config.GDAL_WARP_OPTIONS.copy()
-                + ["NODATA_VALUES_PCT_THRESHOLD={}".format(100 if self._all_touched else 51)]
-            ),
-            creationOptions=gdal_config.GDAL_WARP_CREATION_OPTIONS + ["SPARSE_OK=YES"],
-        )
+        with self._timed("Pretile - Warp #2 (reproject/partial resample)", times):
+            gdal.Warp(
+                self.pretile_path,
+                ds,
+                dstSRS=srs,
+                outputBounds=bounds,
+                outputBoundsSRS=srs,
+                width=width,
+                height=height,
+                warpMemoryLimit=memory_limit or gdal_config.GDAL_MEMORY_LIMIT,
+                warpOptions=(
+                    gdal_config.GDAL_WARP_OPTIONS.copy()
+                    + ["NODATA_VALUES_PCT_THRESHOLD={}".format(100 if self._all_touched else 51)]
+                ),
+                creationOptions=gdal_config.GDAL_WARP_CREATION_OPTIONS + ["SPARSE_OK=YES"],
+            )
+
+        return times
 
     def _rasterize(self, srs, min_pixel_size, block_extent, requested_pixel_size=None,
                    data_type=None, bounds=None, preserve_temp_files=False, memory_limit=None,
@@ -178,6 +183,7 @@ class RasterLayer(Layer):
                   nodata from the calculation.
                 - Apply the data/nodata mask to remove any extra pixels that were actually majority nodata.
         '''
+        times = []
         tmp_dir = "_".join((os.path.abspath(self._name), str(uuid.uuid1())[:4]))
 
         if not os.path.exists(tmp_dir):
@@ -207,15 +213,16 @@ class RasterLayer(Layer):
             if bounds:
                 # First, clip to bounding box extent without reprojecting; this is a
                 # performance optimization to shrink the area that needs to be reprojected.
-                ds = gdal.Warp(
-                    pretile_clip_path,
-                    self._path,
-                    outputBounds=bounds,
-                    outputBoundsSRS=srs,
-                    warpMemoryLimit=memory_limit or gdal_config.GDAL_MEMORY_LIMIT,
-                    warpOptions=gdal_config.GDAL_WARP_OPTIONS.copy(),
-                    creationOptions=gdal_config.GDAL_WARP_CREATION_OPTIONS + ["SPARSE_OK=YES"],
-                )
+                with self._timed("Tile - Pretile (clip)", times):
+                    ds = gdal.Warp(
+                        pretile_clip_path,
+                        self._path,
+                        outputBounds=bounds,
+                        outputBoundsSRS=srs,
+                        warpMemoryLimit=memory_limit or gdal_config.GDAL_MEMORY_LIMIT,
+                        warpOptions=gdal_config.GDAL_WARP_OPTIONS.copy(),
+                        creationOptions=gdal_config.GDAL_WARP_CREATION_OPTIONS + ["SPARSE_OK=YES"],
+                    )
 
                 warp_opts = gdal.SuggestedWarpOutput(ds, ["DST_SRS={}".format(srs)])
                 use_bbox_size = (
@@ -239,93 +246,104 @@ class RasterLayer(Layer):
                 "height": height
             } if width is not None and height is not None else {}
 
-            gdal.Warp(
-                initial_reproj_path,
-                pretile_clip_path if bounds else self._path,
-                dstSRS=srs,
-                outputBounds=bounds,
-                outputBoundsSRS=srs,
-                warpMemoryLimit=memory_limit or gdal_config.GDAL_MEMORY_LIMIT,
-                warpOptions=(
-                    gdal_config.GDAL_WARP_OPTIONS.copy()
-                    + ["NODATA_VALUES_PCT_THRESHOLD={}".format(100 if self._all_touched else 51)]
-                ),
-                creationOptions=gdal_config.GDAL_WARP_CREATION_OPTIONS + ["SPARSE_OK=YES"],
-                **warp_dimensions,
-            )
+            with self._timed("Tile - Warp #1 (reproject/partial resample)", times):
+                gdal.Warp(
+                    initial_reproj_path,
+                    pretile_clip_path if bounds else self._path,
+                    dstSRS=srs,
+                    outputBounds=bounds,
+                    outputBoundsSRS=srs,
+                    warpMemoryLimit=memory_limit or gdal_config.GDAL_MEMORY_LIMIT,
+                    warpOptions=(
+                        gdal_config.GDAL_WARP_OPTIONS.copy()
+                        + ["NODATA_VALUES_PCT_THRESHOLD={}".format(100 if self._all_touched else 51)]
+                    ),
+                    creationOptions=gdal_config.GDAL_WARP_CREATION_OPTIONS + ["SPARSE_OK=YES"],
+                    **warp_dimensions,
+                )
 
         nodata_mask_path = None
         if original_nodata is not None and not self._all_touched:
-            flattened_path = "/vsimem/flattened_{}.tif".format(self._name)
-            GDALHelper.calc(
-                initial_reproj_path, flattened_path, lambda d: d != original_nodata,
-                data_type=gdal.GDT_Byte, nodata_value=0)
+            with self._timed("Tile - Create nodata mask", times):
+                flattened_path = "/vsimem/flattened_{}.tif".format(self._name)
+                GDALHelper.calc(
+                    initial_reproj_path, flattened_path, lambda d: d != original_nodata,
+                    data_type=gdal.GDT_Byte, nodata_value=0)
 
-            nodata_mask_path = "/vsimem/nodata_{}.tif".format(self._name)
+                nodata_mask_path = "/vsimem/nodata_{}.tif".format(self._name)
+                gdal.Translate(
+                    nodata_mask_path, flattened_path,
+                    resampleAlg="mode",
+                    noData="None",
+                    xRes=base_pixel_size,
+                    yRes=base_pixel_size,
+                    creationOptions=gdal_config.GDAL_WARP_CREATION_OPTIONS + ["SPARSE_OK=YES"],
+                )
+
+        warp_path = os.path.join(tmp_dir, "warp_{}.tif".format(self._name))
+        with self._timed("Tile - Translate #1 (reproject/resample)", times):
             gdal.Translate(
-                nodata_mask_path, flattened_path,
-                resampleAlg="mode",
-                noData="None",
+                warp_path, initial_reproj_path,
+                resampleAlg=self._resample_alg,
+                noData=original_nodata,
                 xRes=base_pixel_size,
                 yRes=base_pixel_size,
                 creationOptions=gdal_config.GDAL_WARP_CREATION_OPTIONS + ["SPARSE_OK=YES"],
             )
 
-        warp_path = os.path.join(tmp_dir, "warp_{}.tif".format(self._name))
-        gdal.Translate(
-            warp_path, initial_reproj_path,
-            resampleAlg=self._resample_alg,
-            noData=original_nodata,
-            xRes=base_pixel_size,
-            yRes=base_pixel_size,
-            creationOptions=gdal_config.GDAL_WARP_CREATION_OPTIONS + ["SPARSE_OK=YES"],
-        )
-
         if nodata_mask_path:
             masked_path = os.path.join(tmp_dir, "masked_{}.tif".format(self._name))
-            GDALHelper.calc(
-                [warp_path, nodata_mask_path],
-                masked_path,
-                lambda d: np.where(d[1] == 0, original_nodata, d[0]),
-                nodata_value=original_nodata)
+            with self._timed("Tile - Apply nodata mask", times):
+                GDALHelper.calc(
+                    [warp_path, nodata_mask_path],
+                    masked_path,
+                    lambda d: np.where(d[1] == 0, original_nodata, d[0]),
+                    nodata_value=original_nodata)
             
             warp_path = masked_path
         
-        output_path = os.path.join(tmp_dir, "prepared_{}.tif".format(self._name))
-        is_float = "Float" in self.data_type
-        output_type = data_type if data_type is not None \
-            else self._data_type if self._data_type is not None \
-            else gdal.GDT_Float32 if is_float \
-            else GDALHelper.best_fit_data_type(RasterLayer.get_min_max(warp_path))
+        with self._timed("Tile - Data type/nodata value", times):
+            output_path = os.path.join(tmp_dir, "prepared_{}.tif".format(self._name))
+            is_float = "Float" in self.data_type
+            output_type = data_type if data_type is not None \
+                else self._data_type if self._data_type is not None \
+                else gdal.GDT_Float32 if is_float \
+                else GDALHelper.best_fit_data_type(RasterLayer.get_min_max(warp_path))
 
-        if self._nodata_value is None:
-            self._nodata_value = GDALHelper.best_nodata_value(output_type)
+            if self._nodata_value is None:
+                self._nodata_value = GDALHelper.best_nodata_value(output_type)
 
-        pixel_size = self._get_nearest_divisible_resolution(
-            srs, min_pixel_size, requested_pixel_size, block_extent) if requested_pixel_size \
-            else self._get_nearest_divisible_resolution(
-                srs, min_pixel_size, RasterLayer.get_pixel_size(warp_path), block_extent)
+            pixel_size = self._get_nearest_divisible_resolution(
+                srs, min_pixel_size, requested_pixel_size, block_extent) if requested_pixel_size \
+                else self._get_nearest_divisible_resolution(
+                    srs, min_pixel_size, RasterLayer.get_pixel_size(warp_path), block_extent)
 
-        gdal.Translate(
-            output_path, warp_path,
-            xRes=pixel_size,
-            yRes=pixel_size,
-            outputType=output_type,
-            noData=self._nodata_value,
-            creationOptions=gdal_config.GDAL_WARP_CREATION_OPTIONS + ["SPARSE_OK=YES"],
-        )
+        with self._timed("Tile - Translate #2 (resample)", times):
+            gdal.Translate(
+                output_path, warp_path,
+                xRes=pixel_size,
+                yRes=pixel_size,
+                outputType=output_type,
+                noData=self._nodata_value,
+                creationOptions=gdal_config.GDAL_WARP_CREATION_OPTIONS + ["SPARSE_OK=YES"],
+            )
 
         final_output_path = os.path.join(tmp_dir, "{}.tif".format(self._name))
 
-        GDALHelper.calc(
-            output_path, final_output_path,
-            lambda d: np.where(d == original_nodata, self._nodata_value, d)
+        with self._timed("Tile - Set nodata/drop nulls", times):
+            GDALHelper.calc(
+                output_path, final_output_path,
+                lambda d: np.where(d == original_nodata, self._nodata_value, d)
+            )
+
+            self._drop_nulls(final_output_path)
+
+        return (
+            times,
+            RasterLayer(
+                final_output_path, self._attributes, self._attribute_table,
+                date=self._date, tags=self._tags, allow_nulls=self._allow_nulls)
         )
-
-        self._drop_nulls(final_output_path)
-
-        return RasterLayer(final_output_path, self._attributes, self._attribute_table,
-                           date=self._date, tags=self._tags, allow_nulls=self._allow_nulls)
 
     def _drop_nulls(self, path):
         # If this layer has an attribute table attached, drop any pixel values

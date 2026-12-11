@@ -3,6 +3,7 @@ import uuid
 import logging
 import json
 import pandas as pd
+import geopandas as gpd
 import shutil
 from glob import glob
 from mojadata import cleanup
@@ -137,9 +138,12 @@ class VectorLayer(Layer):
     def _pretile(self, srs, bounds, **kwargs):
         working_dir = os.path.dirname(self.pretile_path)
         os.makedirs(working_dir, exist_ok=True)
-        self._do_initial_transform(working_dir, srs, bounds)
+        times, _ = self._do_initial_transform(working_dir, srs, bounds)
+        
+        return times
 
     def _do_initial_transform(self, working_dir, srs, bounds):
+        times = []
         reproj_opts = self._base_ogr2ogr_opts + ["-t_srs", str(srs)]
         if self._layer:
             reproj_opts += [self._layer]
@@ -148,7 +152,8 @@ class VectorLayer(Layer):
         # include the spat/spat_srs extent filter in the same operation results in an incorrect
         # spatial extent in the output layer.
         initial_reproj_path = os.path.join(working_dir, self._make_name("_reproj.db"))
-        gdal.VectorTranslate(initial_reproj_path, self._path, format="SQLite", options=reproj_opts)
+        with self._timed("Pretile - VectorTranslate #1 (reproject)", times):
+            gdal.VectorTranslate(initial_reproj_path, self._path, format="SQLite", options=reproj_opts)
 
         if bounds:
             reproj_opts += ["-spat_srs", str(srs), "-spat"] \
@@ -169,14 +174,16 @@ class VectorLayer(Layer):
             reproj_opts += ["-select", ",".join(selected_attributes)]
 
         reproj_path = os.path.join(working_dir, "{}.db".format(self.pretile_key))
-        ds = gdal.VectorTranslate(reproj_path, initial_reproj_path, format="SQLite", options=reproj_opts)
-        ds.FlushCache()
-        del ds
+        with self._timed("Pretile - VectorTranslate #2 (crop/select)", times):
+            ds = gdal.VectorTranslate(reproj_path, initial_reproj_path, format="SQLite", options=reproj_opts)
+            ds.FlushCache()
+            del ds
 
-        return reproj_path
+        return times, reproj_path
 
     def _rasterize(self, srs, min_pixel_size, block_extent, requested_pixel_size=None,
                    data_type=None, bounds=None, preserve_temp_files=False, **kwargs):
+        times = []
         tmp_dir = "_".join((os.path.abspath(self._make_name()), str(uuid.uuid1())[:4]))
         if not os.path.exists(tmp_dir):
             os.makedirs(tmp_dir)
@@ -195,67 +202,78 @@ class VectorLayer(Layer):
                     dest_path = "{}{}".format(os.path.splitext(reproj_path)[0], pretile_file_ext)
                     shutil.copyfile(pretile_file_path, dest_path)
         else:
-            reproj_path = self._do_initial_transform(tmp_dir, srs, bounds)
+            pretile_times, reproj_path = self._do_initial_transform(tmp_dir, srs, bounds)
+            times.extend(pretile_times)
         
         if not os.path.exists(reproj_path):
             self.add_message((logging.WARN, "No features remaining in the study area - resolution may be too coarse."))
-            return None
+            return None, None
 
         where_clause = "{} IS NOT NULL".format(self._id_attribute)
         if not self._raw:
-            self._build_attribute_table(reproj_path)
+            with self._timed("Tile - Build attribute table", times):
+                self._build_attribute_table(reproj_path)
         else:
-            if self._attributes[0].has_filter:
-                filtered_values = self._build_raw_filter(reproj_path)
-                if not filtered_values:
-                    self.add_message((logging.WARN, "{} has no unfiltered values - skipping".format(self._name)))
-                    return None
-                
-                where_clause += " AND CAST({} AS STR) IN ({})".format(
-                    self._id_attribute,
-                    ",".join(("'{}'".format(v) for v in filtered_values)))
+            with self._timed("Tile - Build raw filter", times):
+                if self._attributes[0].has_filter:
+                    filtered_values = self._build_raw_filter(reproj_path)
+                    if not filtered_values:
+                        self.add_message((logging.WARN, "{} has no unfiltered values - skipping".format(self._name)))
+                        return None, None
+                    
+                    where_clause += " AND CAST({} AS STR) IN ({})".format(
+                        self._id_attribute,
+                        ",".join(("'{}'".format(v) for v in filtered_values)))
 
         clip_path = os.path.join(tmp_dir, self._make_name("_clip.db"))
-        gdal.VectorTranslate(clip_path, reproj_path, format="SQLite",
-                             options=self._base_ogr2ogr_opts + [
-            "-select", self._id_attribute,
-            "-where", where_clause])
+        with self._timed("Tile - VectorTranslate (filter)", times):
+            gdal.VectorTranslate(clip_path, reproj_path, format="SQLite",
+                                options=self._base_ogr2ogr_opts + [
+                "-select", self._id_attribute,
+                "-where", where_clause])
 
         # Check that some geometry actually made it through the filtering process - calling
         # gdal.Rasterize on an empty vector layer will cause a hard crash in GDAL.
         if VectorLayer.is_empty_layer(clip_path):
             self.add_message((logging.WARN, "{} is empty - skipping".format(self._name)))
-            return None
+            return None, None
 
-        self._data_type = data_type if data_type is not None \
-            else self._data_type if self._data_type is not None \
-            else self._get_native_data_type() if self._raw \
-            else GDALHelper.best_fit_data_type(
-                (0, max(self._attribute_table) if self._attribute_table else 0))
+        with self._timed("Tile - Data type/nodata value", times):
+            self._data_type = data_type if data_type is not None \
+                else self._data_type if self._data_type is not None \
+                else self._get_native_data_type() if self._raw \
+                else GDALHelper.best_fit_data_type(
+                    (0, max(self._attribute_table) if self._attribute_table else 0))
 
-        if self._nodata_value is None:
-            self._nodata_value = GDALHelper.best_nodata_value(self._data_type)
+            if self._nodata_value is None:
+                self._nodata_value = GDALHelper.best_nodata_value(self._data_type)
 
         # Fix for complicated geometry making rasterization very slow (days instead
         # of hours).
-        self._clean_multipolygons(clip_path)
+        with self._timed("Tile - Clean multipolygons", times):
+            self._clean_multipolygons(clip_path)
 
         tmp_raster_path = os.path.join(tmp_dir, self._make_name(".tiff"))
-        gdal.Rasterize(tmp_raster_path, clip_path,
-            layers=["exploded"],
-            xRes=min_pixel_size, yRes=min_pixel_size,
-            outputSRS=srs, outputBounds=bounds,
-            attribute=self._id_attribute,
-            noData=self._nodata_value,
-            creationOptions=gdal_config.GDAL_RASTERIZE_CREATION_OPTIONS + ["SPARSE_OK=YES"],
-            targetAlignedPixels=True,
-            optim="VECTOR",
-            allTouched=self._all_touched,
-            options=gdal_config.GDAL_RASTERIZE_OPTIONS.copy() \
-                + ["-ot", GDALHelper.type_code_lookup.get(self._data_type) or "Float32"])
+        with self._timed("Tile - Rasterize", times):
+            gdal.Rasterize(tmp_raster_path, clip_path,
+                layers=["exploded"],
+                xRes=min_pixel_size, yRes=min_pixel_size,
+                outputSRS=srs, outputBounds=bounds,
+                attribute=self._id_attribute,
+                noData=self._nodata_value,
+                creationOptions=gdal_config.GDAL_RASTERIZE_CREATION_OPTIONS + ["SPARSE_OK=YES"],
+                targetAlignedPixels=True,
+                optim="VECTOR",
+                allTouched=self._all_touched,
+                options=gdal_config.GDAL_RASTERIZE_OPTIONS.copy() \
+                    + ["-ot", GDALHelper.type_code_lookup.get(self._data_type) or "Float32"])
 
-        return RasterLayer(tmp_raster_path, self.attributes, self._attribute_table,
-                           date=self._date, tags=self._tags, allow_nulls=self._allow_nulls)
+        return (
+            times,
+            RasterLayer(
+                tmp_raster_path, self.attributes, self._attribute_table,
+                date=self._date, tags=self._tags, allow_nulls=self._allow_nulls)
+        )
 
     def is_empty(self):
         return VectorLayer.is_empty_layer(self._path, self._layer or 0)

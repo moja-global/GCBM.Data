@@ -100,5 +100,9 @@ class DummyLayer(Layer):
         band = None
         dummy_raster = None
 
-        return RasterLayer(output_path, self._attributes, self._attribute_table, tags=self._tags,
-                           name=self._name)
+        return (
+            [],
+            RasterLayer(
+                output_path, self._attributes, self._attribute_table, tags=self._tags,
+                name=self._name)
+        )
