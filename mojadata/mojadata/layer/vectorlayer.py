@@ -2,8 +2,10 @@
 import uuid
 import logging
 import json
-import pandas as pd
 import shutil
+import sqlite3
+import pandas as pd
+import numpy as np
 from glob import glob
 from mojadata import cleanup
 from mojadata.util import ogr
@@ -137,9 +139,12 @@ class VectorLayer(Layer):
     def _pretile(self, srs, bounds, **kwargs):
         working_dir = os.path.dirname(self.pretile_path)
         os.makedirs(working_dir, exist_ok=True)
-        self._do_initial_transform(working_dir, srs, bounds)
+        times, _ = self._do_initial_transform(working_dir, srs, bounds)
+        
+        return times
 
     def _do_initial_transform(self, working_dir, srs, bounds):
+        times = []
         reproj_opts = self._base_ogr2ogr_opts + ["-t_srs", str(srs)]
         if self._layer:
             reproj_opts += [self._layer]
@@ -148,7 +153,8 @@ class VectorLayer(Layer):
         # include the spat/spat_srs extent filter in the same operation results in an incorrect
         # spatial extent in the output layer.
         initial_reproj_path = os.path.join(working_dir, self._make_name("_reproj.db"))
-        gdal.VectorTranslate(initial_reproj_path, self._path, format="SQLite", options=reproj_opts)
+        with self._timed("Pretile - VectorTranslate #1 (reproject)", times):
+            gdal.VectorTranslate(initial_reproj_path, self._path, format="SQLite", options=reproj_opts)
 
         if bounds:
             reproj_opts += ["-spat_srs", str(srs), "-spat"] \
@@ -169,14 +175,16 @@ class VectorLayer(Layer):
             reproj_opts += ["-select", ",".join(selected_attributes)]
 
         reproj_path = os.path.join(working_dir, "{}.db".format(self.pretile_key))
-        ds = gdal.VectorTranslate(reproj_path, initial_reproj_path, format="SQLite", options=reproj_opts)
-        ds.FlushCache()
-        del ds
+        with self._timed("Pretile - VectorTranslate #2 (crop/select)", times):
+            ds = gdal.VectorTranslate(reproj_path, initial_reproj_path, format="SQLite", options=reproj_opts)
+            ds.FlushCache()
+            del ds
 
-        return reproj_path
+        return times, reproj_path
 
     def _rasterize(self, srs, min_pixel_size, block_extent, requested_pixel_size=None,
                    data_type=None, bounds=None, preserve_temp_files=False, **kwargs):
+        times = []
         tmp_dir = "_".join((os.path.abspath(self._make_name()), str(uuid.uuid1())[:4]))
         if not os.path.exists(tmp_dir):
             os.makedirs(tmp_dir)
@@ -195,67 +203,81 @@ class VectorLayer(Layer):
                     dest_path = "{}{}".format(os.path.splitext(reproj_path)[0], pretile_file_ext)
                     shutil.copyfile(pretile_file_path, dest_path)
         else:
-            reproj_path = self._do_initial_transform(tmp_dir, srs, bounds)
+            pretile_times, reproj_path = self._do_initial_transform(tmp_dir, srs, bounds)
+            times.extend(pretile_times)
         
         if not os.path.exists(reproj_path):
             self.add_message((logging.WARN, "No features remaining in the study area - resolution may be too coarse."))
-            return None
+            return None, None
 
         where_clause = "{} IS NOT NULL".format(self._id_attribute)
         if not self._raw:
-            self._build_attribute_table(reproj_path)
+            with self._timed("Tile - Build attribute table", times):
+                has_data = self._build_attribute_table(reproj_path)
+                if not has_data:
+                    self.add_message((logging.WARN, "{} is empty - skipping".format(self._name)))
+                    return None, None
         else:
-            if self._attributes[0].has_filter:
-                filtered_values = self._build_raw_filter(reproj_path)
-                if not filtered_values:
-                    self.add_message((logging.WARN, "{} has no unfiltered values - skipping".format(self._name)))
-                    return None
-                
-                where_clause += " AND CAST({} AS STR) IN ({})".format(
-                    self._id_attribute,
-                    ",".join(("'{}'".format(v) for v in filtered_values)))
+            with self._timed("Tile - Build raw filter", times):
+                if self._attributes[0].has_filter:
+                    filtered_values = self._build_raw_filter(reproj_path)
+                    if not filtered_values:
+                        self.add_message((logging.WARN, "{} has no unfiltered values - skipping".format(self._name)))
+                        return None, None
+                    
+                    where_clause += " AND CAST({} AS STR) IN ({})".format(
+                        self._id_attribute,
+                        ",".join(("'{}'".format(v) for v in filtered_values)))
 
         clip_path = os.path.join(tmp_dir, self._make_name("_clip.db"))
-        gdal.VectorTranslate(clip_path, reproj_path, format="SQLite",
-                             options=self._base_ogr2ogr_opts + [
-            "-select", self._id_attribute,
-            "-where", where_clause])
+        with self._timed("Tile - VectorTranslate (filter)", times):
+            gdal.VectorTranslate(clip_path, reproj_path, format="SQLite",
+                                options=self._base_ogr2ogr_opts + [
+                "-select", self._id_attribute,
+                "-where", where_clause])
 
         # Check that some geometry actually made it through the filtering process - calling
         # gdal.Rasterize on an empty vector layer will cause a hard crash in GDAL.
         if VectorLayer.is_empty_layer(clip_path):
             self.add_message((logging.WARN, "{} is empty - skipping".format(self._name)))
-            return None
+            return None, None
 
-        self._data_type = data_type if data_type is not None \
-            else self._data_type if self._data_type is not None \
-            else self._get_native_data_type() if self._raw \
-            else GDALHelper.best_fit_data_type(
-                (0, max(self._attribute_table) if self._attribute_table else 0))
+        with self._timed("Tile - Data type/nodata value", times):
+            self._data_type = data_type if data_type is not None \
+                else self._data_type if self._data_type is not None \
+                else self._get_native_data_type() if self._raw \
+                else GDALHelper.best_fit_data_type(
+                    (0, max(self._attribute_table) if self._attribute_table else 0))
 
-        if self._nodata_value is None:
-            self._nodata_value = GDALHelper.best_nodata_value(self._data_type)
+            if self._nodata_value is None:
+                self._nodata_value = GDALHelper.best_nodata_value(self._data_type)
 
         # Fix for complicated geometry making rasterization very slow (days instead
         # of hours).
-        self._clean_multipolygons(clip_path)
+        with self._timed("Tile - Clean multipolygons", times):
+            self._clean_multipolygons(clip_path)
 
         tmp_raster_path = os.path.join(tmp_dir, self._make_name(".tiff"))
-        gdal.Rasterize(tmp_raster_path, clip_path,
-            layers=["exploded"],
-            xRes=min_pixel_size, yRes=min_pixel_size,
-            outputSRS=srs, outputBounds=bounds,
-            attribute=self._id_attribute,
-            noData=self._nodata_value,
-            creationOptions=gdal_config.GDAL_RASTERIZE_CREATION_OPTIONS + ["SPARSE_OK=YES"],
-            targetAlignedPixels=True,
-            optim="VECTOR",
-            allTouched=self._all_touched,
-            options=gdal_config.GDAL_RASTERIZE_OPTIONS.copy() \
-                + ["-ot", GDALHelper.type_code_lookup.get(self._data_type) or "Float32"])
+        with self._timed("Tile - Rasterize", times):
+            gdal.Rasterize(tmp_raster_path, clip_path,
+                layers=["exploded"],
+                xRes=min_pixel_size, yRes=min_pixel_size,
+                outputSRS=srs, outputBounds=bounds,
+                attribute=self._id_attribute,
+                noData=self._nodata_value,
+                creationOptions=gdal_config.GDAL_RASTERIZE_CREATION_OPTIONS + ["SPARSE_OK=YES"],
+                targetAlignedPixels=True,
+                optim="VECTOR",
+                allTouched=self._all_touched,
+                options=gdal_config.GDAL_RASTERIZE_OPTIONS.copy() \
+                    + ["-ot", GDALHelper.type_code_lookup.get(self._data_type) or "Float32"])
 
-        return RasterLayer(tmp_raster_path, self.attributes, self._attribute_table,
-                           date=self._date, tags=self._tags, allow_nulls=self._allow_nulls)
+        return (
+            times,
+            RasterLayer(
+                tmp_raster_path, self.attributes, self._attribute_table,
+                date=self._date, tags=self._tags, allow_nulls=self._allow_nulls)
+        )
 
     def is_empty(self):
         return VectorLayer.is_empty_layer(self._path, self._layer or 0)
@@ -345,102 +367,120 @@ class VectorLayer(Layer):
         if not ds:
             raise IOError("Error reading file: {}".format(path))
 
-        selected_attributes = {attr.name for attr in self._attributes}
-        found_attributes = set()
+        layer = ds.GetLayer()
+        if layer.GetFeatureCount() < 1:
+            return False
+
+        geom_table = layer.GetName()
+        layer.CreateField(ogr.FieldDefn(self._id_attribute, ogr.OFTInteger))
         layer = None
-        try:
-            layer = ds.GetLayer()
-            layer.CreateField(ogr.FieldDefn(self._id_attribute, ogr.OFTInteger))
+        ds = None
 
-            # Workaround for feature updates breaking iteration in some vector
-            # layer types like SQLite: get features by ID instead of iterating
-            # over the collection.
-            # https://gis.stackexchange.com/questions/109194/setfeature-creates-infinite-loop-when-updating-sqlite-feature-using-ogr
-            feature_ids = [feature.GetFID() for feature in layer]
-            if not feature_ids:
-                return
+        layer_conn = sqlite3.connect(path)
+        all_selected_attributes = [attr.name for attr in self._attributes]
+        all_layer_attributes = pd.read_sql(
+            f"PRAGMA TABLE_INFO({geom_table})", layer_conn
+        ).name.to_list()
 
-            next_value_id = 1
-            ds.StartTransaction()
-            for feature_id in feature_ids:
-                feature = layer.GetFeature(feature_id)
-                try:
-                    attribute_values = [None] * len(self._attributes)
-                    layer_attribute_values = []
-                    for i, attr in enumerate(self._attributes):
-                        # Try to get the attribute from the feature as-is,
-                        # then retry as plain ASCII in case it's a unicode
-                        # mismatch issue.
-                        for attr_name in (attr.name, attr.name.encode("ascii", "ignore")):
-                            try:
-                                raw_attr_value = feature[attr_name]
-                                attr_value = (
-                                    attr.sub(raw_attr_value) if attr.filter(raw_attr_value)
-                                    else None)
-                                
-                                attribute_values[i] = attr_value
-                                layer_attribute_values.append(attr_value)
-                                found_attributes.add(attr.name)
-                                break
-                            except:
-                                pass
-                    
-                    # Don't rasterize polygons where any of the selected attributes
-                    # are null, unless the user explicitly allows it.
-                    if not self._allow_nulls and not ValidationHelper.no_empty_values(layer_attribute_values):
-                        continue
+        # Select the attributes to be tiled and any needed to join to the extended
+        # attribute table.
+        selected_layer_attributes = set(
+            a for a in all_selected_attributes if a.lower() in all_layer_attributes
+        ).union(
+            {c for c in self._extended_attributes.columns if c.lower() in all_layer_attributes}
+            if self._extended_attributes is not None
+            else set()
+        )
 
-                    if self._extended_attributes is not None and not self._extended_attributes.empty:
-                        feature_attribute_names = set(feature.keys()) - {self._id_attribute}
-                        join_keys = list(
-                            feature_attribute_names.intersection(
-                                {c.lower() for c in self._extended_attributes.columns}
-                            )
-                        )
-                        
-                        join_data = pd.DataFrame({k: [feature[k]] for k in join_keys})
-                        extended_attributes = pd.merge(
-                            join_data.astype(str),
-                            self._extended_attributes.rename(columns=str.lower).astype(str),
-                            on=join_keys)
+        attr_select = ",".join((f'{a} AS "{a}"' for a in selected_layer_attributes))
+        features = pd.read_sql(
+            f"""
+            SELECT
+                _ROWID_ AS layer_rowid,
+                {attr_select}
+            FROM {geom_table}
+            """,
+            layer_conn
+        )
 
-                        if extended_attributes.empty or len(extended_attributes) > 1:
-                            raise RuntimeError(
-                                "Failed to join extended attribute table in {}, keys: {}".format(
-                                    path, join_keys))
+        found_attributes = selected_layer_attributes.copy().union(
+            set(self._extended_attributes.columns)
+            if self._extended_attributes is not None
+            else set()
+        )
 
-                        extended_attribute_values = extended_attributes.iloc[0].to_dict()
-                        for i, attr_name in enumerate((attr.name for attr in self._attributes)):
-                            if attr_name.lower() in extended_attribute_values:
-                                attribute_values[i] = extended_attribute_values[attr_name.lower()]
-                                found_attributes.add(attr_name)
-                    
-                    value_id = None
-                    existing_key = [k for k, v in self._attribute_table.items()
-                                    if v == attribute_values]
-                    if existing_key:
-                        value_id = existing_key[0]
-                    else:
-                        value_id = next_value_id
-                        self._attribute_table[value_id] = attribute_values
-                        next_value_id += 1
-
-                    feature[self._id_attribute] = value_id
-                    layer.SetFeature(feature)
-                finally:
-                    feature = None
-
-            ds.CommitTransaction()
-        except Exception as e:
-            self.add_message((logging.ERROR, "Error in {}: {}".format(path, e)))
-        finally:
-            layer = None
-            ds = None
-
-        missing_attributes = selected_attributes - found_attributes
+        missing_attributes = set(all_selected_attributes) - found_attributes
         if missing_attributes:
             self.add_message((logging.WARNING, "Attributes not found in {}: {}".format(
                 path, ", ".join(missing_attributes))))
+
+        try:
+            unique_features = features.groupby(
+                list(selected_layer_attributes), as_index=False
+            ).agg(list)
+            
+            for attr in self._attributes:
+                def filter_sub(row):
+                    row[attr.name] = (
+                        attr.sub(row[attr.name])
+                        if attr.filter(row[attr.name])
+                        else None
+                    )
+
+                    return row
+                    
+                unique_features = unique_features.apply(filter_sub, axis=1)
+            
+            if not self._allow_nulls:
+                unique_features = unique_features[~unique_features.isna().any(axis=1)]
+
+            unique_features[self._id_attribute] = np.arange(1, len(unique_features) + 1)
+
+            if self._extended_attributes is not None and not self._extended_attributes.empty:
+                feature_attribute_names = set(unique_features.columns) - {self._id_attribute}
+                join_keys = list(
+                    feature_attribute_names.intersection(
+                        {c.lower() for c in self._extended_attributes.columns}
+                    )
+                )
+                
+                unique_features = pd.merge(
+                    unique_features.astype(str),
+                    self._extended_attributes.astype(str),
+                    on=join_keys,
+                    suffixes=["", "_extended"],
+                    how="left",
+                )
+
+                if unique_features.empty or len(unique_features) > 1:
+                    raise RuntimeError(
+                        "Failed to join extended attribute table in {}, keys: {}".format(
+                            path, join_keys))
+
+            self._attribute_table = (
+                unique_features.drop(columns="layer_rowid")
+                .set_index(self._id_attribute)[all_selected_attributes]
+                .T
+                .to_dict(orient="list")
+            )
+
+            unique_features.explode("layer_rowid").to_sql("tiler_id", layer_conn)
+            layer_conn.execute(
+                f"""
+                UPDATE {geom_table}
+                SET {self._id_attribute} = t.{self._id_attribute}
+                FROM tiler_id t
+                WHERE {geom_table}._ROWID_ = t.layer_rowid
+                """
+            )
+            
+            layer_conn.commit()
+            layer_conn.close()
+            
+            return True
+        except Exception as e:
+            self.add_message((logging.ERROR, "Error in {}: {}".format(path, e)))
+            return False
 
     def _get_native_data_type(self):
         ds = ogr.Open(self._path, 0)

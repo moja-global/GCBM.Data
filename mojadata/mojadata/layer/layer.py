@@ -2,6 +2,8 @@
 import math
 import logging
 import uuid
+import time
+from contextlib import contextmanager
 from mojadata.util import gdalconst
 from mojadata.util.gdalhelper import GDALHelper
 from mojadata.util import gdal
@@ -162,7 +164,10 @@ class Layer(object):
         '''
         gdal.PushErrorHandler(self._gdal_error_handler)
         try:
-            result = self._rasterize(*args, **kwargs)
+            times, result = self._rasterize(*args, **kwargs)
+            for time in times or []:
+                self.add_message((logging.DEBUG, time))
+
             if result and result.is_empty():
                 self.add_message((logging.INFO, f"{self.name} has no data after processing"))
                 
@@ -187,7 +192,10 @@ class Layer(object):
         '''
         gdal.PushErrorHandler(self._gdal_error_handler)
         try:
-            self._pretile(srs, bounds, **kwargs)
+            times = self._pretile(srs, bounds, **kwargs)
+            for time in times or []:
+                self.add_message((logging.DEBUG, time))
+            
             return self.messages
         except Exception as e:
             self.add_message((logging.ERROR, str(e)))
@@ -249,3 +257,9 @@ class Layer(object):
         err_msg = err_msg.replace("\n", " ")
         err_class = error_types.get(err_class, "None")
         self._messages.append((logging.DEBUG, ": ".join((err_class, err_msg))))
+
+    @contextmanager
+    def _timed(self, label, out_messages):
+        start = time.time()
+        yield
+        out_messages.append(f"{label}: {(time.time() - start)} s")

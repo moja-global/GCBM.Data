@@ -130,7 +130,7 @@ class DisturbanceLayer(Layer):
         return self._layer.is_empty()
 
     def _pretile(self, srs, bounds, **kwargs):
-        self._layer.pretile(srs, bounds, **kwargs)
+        return self._layer.pretile(srs, bounds, **kwargs)
 
     def _rasterize(self, srs, min_pixel_size, block_extent, requested_pixel_size=None,
                    data_type=None, bounds=None, **kwargs):
@@ -140,7 +140,7 @@ class DisturbanceLayer(Layer):
 
         self.messages = messages
         if not raster:
-            return None
+            return None, None
 
         uninterpreted_layer = not self._layer.attributes
         if uninterpreted_layer:
@@ -180,9 +180,9 @@ class DisturbanceLayer(Layer):
         )
         
         if not attribute_table:
-            return None
+            return None, None
 
-        return RasterLayer(raster.path, self.attributes, attribute_table, tags=self.tags)
+        return None, RasterLayer(raster.path, self.attributes, attribute_table, tags=self.tags)
 
     def _build_attribute_table(self, layer):
         attr_table = {}
