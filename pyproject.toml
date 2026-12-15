@@ -12,6 +12,6 @@ version = "4.9.8"
 requires-python = ">= 3.9"
 dependencies = [
     "gdal", "gdal_utils", "numpy", "simplejson", "future", "psutil",
-    "six", "ftfy", "geopandas"
+    "six", "ftfy", "geopandas", "pyarrow"
 ]
 
