@@ -6,6 +6,8 @@ import shutil
 import sqlite3
 import pandas as pd
 import numpy as np
+from ftfy import fix_encoding
+from ftfy import guess_bytes
 from glob import glob
 from mojadata import cleanup
 from mojadata.util import ogr
@@ -377,6 +379,8 @@ class VectorLayer(Layer):
         ds = None
 
         layer_conn = sqlite3.connect(path)
+        layer_conn.text_factory = lambda s: fix_encoding(guess_bytes(s)[0])
+
         all_selected_attributes = [attr.name for attr in self._attributes]
         all_layer_attributes = pd.read_sql(
             f"PRAGMA TABLE_INFO({geom_table})", layer_conn
@@ -420,10 +424,13 @@ class VectorLayer(Layer):
             ).agg(list)
             
             for attr in self._attributes:
+                if attr.name not in all_layer_attributes:
+                    continue
+                
                 def filter_sub(row):
                     row[attr.name] = (
-                        attr.sub(row[attr.name])
-                        if attr.filter(row[attr.name])
+                        attr.sub(row.get(attr.name))
+                        if (attr.filter(row.get(attr.name)) if attr.has_filter else True)
                         else None
                     )
 
@@ -440,31 +447,31 @@ class VectorLayer(Layer):
                 feature_attribute_names = set(unique_features.columns) - {self._id_attribute}
                 join_keys = list(
                     feature_attribute_names.intersection(
-                        {c.lower() for c in self._extended_attributes.columns}
+                        set(self._extended_attributes.columns)
                     )
                 )
-                
+
+                join_dtypes = {c: str for c in join_keys}
+                original_dtypes = unique_features.dtypes
                 unique_features = pd.merge(
-                    unique_features.astype(str),
-                    self._extended_attributes.astype(str),
+                    unique_features.astype(join_dtypes),
+                    self._extended_attributes.astype(join_dtypes),
                     on=join_keys,
                     suffixes=["", "_extended"],
                     how="left",
-                )
-
-                if unique_features.empty or len(unique_features) > 1:
-                    raise RuntimeError(
-                        "Failed to join extended attribute table in {}, keys: {}".format(
-                            path, join_keys))
+                ).astype(original_dtypes)
 
             self._attribute_table = (
-                unique_features.drop(columns="layer_rowid")
-                .set_index(self._id_attribute)[all_selected_attributes]
+                unique_features[[self._id_attribute, *all_selected_attributes]]
+                .set_index(self._id_attribute)
                 .T
                 .to_dict(orient="list")
             )
 
-            unique_features.explode("layer_rowid").to_sql("tiler_id", layer_conn)
+            unique_features.explode("layer_rowid")[
+                [self._id_attribute, "layer_rowid"]
+            ].to_sql("tiler_id", layer_conn)
+
             layer_conn.execute(
                 f"""
                 UPDATE {geom_table}
