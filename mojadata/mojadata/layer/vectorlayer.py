@@ -424,7 +424,7 @@ class VectorLayer(Layer):
             ).agg(list)
             
             for attr in self._attributes:
-                if attr.name not in all_layer_attributes:
+                if attr.name.lower() not in all_layer_attributes:
                     continue
                 
                 def filter_sub(row):
