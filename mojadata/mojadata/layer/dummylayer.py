@@ -69,6 +69,10 @@ class DummyLayer(Layer):
     def attribute_table(self):
         return self._attribute_table
 
+    @property
+    def pretile_key(self):
+        return self._name
+
     def _rasterize(self, srs, min_pixel_size, block_extent, requested_pixel_size=None,
                    data_type=None, bounds=None, preserve_temp_files=False, memory_limit=None,
                    **kwargs):
